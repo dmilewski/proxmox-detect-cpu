@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# cputest.sh — Detect x86-64 micro-arch levels (v2/v3/v4) and show a tidy summary.
+# Options:
+#   --no-color   disable ANSI colors
+#   --full       also print the full "common flags across all cores" list
+
+set -euo pipefail
+
+# ------------------------ Options & color ------------------------
+USE_COLOR=1
+SHOW_FULL=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-color) USE_COLOR=0 ;;
+    --full)     SHOW_FULL=1 ;;
+  esac
+done
+
+if [[ ! -t 1 ]]; then USE_COLOR=0; fi
+
+if (( USE_COLOR )); then
+  C_ORANGE=$'\e[38;5;208m'
+  C_GRAY=$'\e[90m'
+  C_GREEN=$'\e[32m'
+  C_CYAN=$'\e[36m'
+  C_RESET=$'\e[0m'
+  C_BOLD=$'\e[1m'
+else
+  C_ORANGE=""; C_GRAY=""; C_GREEN=""; C_CYAN=""; C_RESET=""; C_BOLD=""
+fi
+
+# ------------------------ Header ------------------------
+print_header() {
+cat <<'EOF'
+               P R O X M O X   V M   C P U   C H E C K
+
+EOF
+}
+
+print_header
+echo
+
+# ------------------------ Collect flags ------------------------
+mapfile -t all_flags < <(grep -E '^flags\s*:' /proc/cpuinfo | cut -d: -f2- | sed 's/^[[:space:]]*//')
+if ((${#all_flags[@]}==0)); then
+  echo "Could not read CPU flags from /proc/cpuinfo." >&2
+  exit 1
+fi
+
+# Build intersection of flags across all cores
+read -ra base <<< "${all_flags[0]}"
+declare -A present
+for f in "${base[@]}"; do present["$f"]=1; done
+for ((i=1;i<${#all_flags[@]};i++)); do
+  declare -A cur=()
+  read -ra tmp <<< "${all_flags[$i]}"
+  for f in "${tmp[@]}"; do cur["$f"]=1; done
+  for f in "${!present[@]}"; do
+    [[ -n "${cur[$f]:-}" ]] || unset 'present[$f]'
+  done
+done
+
+has() { [[ -n "${present[$1]:-}" ]]; }
+require_all() { for f in "$@"; do has "$f" || return 1; done; }
+
+# ------------------------ Levels (psABI/GCC aligned) ------------------------
+v2_req=(cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3)
+v3_req=(avx avx2 bmi1 bmi2 f16c fma movbe xsave)
+has_lzcnt() { has lzcnt || has abm; }
+v4_req=(avx512f avx512dq avx512cd avx512bw avx512vl)
+
+level=1
+if require_all "${v2_req[@]}"; then
+  level=2
+  if require_all "${v3_req[@]}" && has_lzcnt; then
+    level=3
+    if require_all "${v4_req[@]}"; then
+      level=4
+    fi
+  fi
+fi
+
+cpu_model=$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^[[:space:]]*//')
+
+# ------------------------ Pretty printing helpers ------------------------
+comma_join() { local IFS=", "; echo "$*"; }
+print_cols() { # prints words in N columns (default 4)
+  local COLS=${1:-4}; shift
+  local i=0
+  for w in "$@"; do
+    printf "  %-14s" "$w"
+    (( ++i % COLS == 0 )) && printf "\n"
+  done
+  (( i % COLS )) && printf "\n"
+}
+
+# ------------------------ Output ------------------------
+echo "${C_BOLD}CPU:${C_RESET} $cpu_model"
+case $level in
+  4) echo "${C_BOLD}Detected level:${C_RESET} ${C_ORANGE}x86-64-v4${C_RESET}" ;;
+  3) echo "${C_BOLD}Detected level:${C_RESET} ${C_GREEN}x86-64-v3${C_RESET}" ;;
+  2) echo "${C_BOLD}Detected level:${C_RESET} ${C_CYAN}x86-64-v2${C_RESET}" ;;
+  1) echo "${C_BOLD}Detected level:${C_RESET} x86-64-v1 baseline" ;;
+esac
+echo
+
+echo "${C_BOLD}Key capabilities:${C_RESET}"
+# Show a concise, readable summary
+summary_flags=(avx avx2 fma f16c bmi1 bmi2 movbe lzcnt aes pclmulqdq sha_ni adx invpcid fsgsbase rdseed rtm hle)
+have=(); for f in "${summary_flags[@]}"; do [[ -n "${present[$f]:-}" ]] && have+=("$f"); done
+print_cols 6 "${have[@]}"
+echo
+
+echo "${C_BOLD}Level criteria check:${C_RESET}"
+printf "  v2 requires: "; print_cols 6 "${v2_req[@]}"
+printf "  v3 adds:     "; print_cols 6 "${v3_req[@]}" lzcnt
+printf "  v4 adds:     "; print_cols 6 "${v4_req[@]}"
+echo
+
+if (( SHOW_FULL )); then
+  echo "${C_BOLD}Common flags across all cores:${C_RESET}"
+  mapfile -t all_present_sorted < <(printf '%s\n' "${!present[@]}" | sort)
+  # print in 6 columns for compactness
+  print_cols 6 "${all_present_sorted[@]}"
+fi
+exit 0
+
